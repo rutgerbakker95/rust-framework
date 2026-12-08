@@ -61,6 +61,12 @@ struct VideoForm {
 
 #[derive(serde::Deserialize, Validate)]
 #[validate(anyone)]
+struct DocumentForm {
+    document: UploadedFile,
+}
+
+#[derive(serde::Deserialize, Validate)]
+#[validate(anyone)]
 struct GalleryForm {
     #[serde(default)]
     photos: Vec<UploadedFile>,
@@ -251,6 +257,11 @@ fn app_with(configure: impl FnOnce(&mut laravel::config::Config) + 'static) -> A
                     })
                     .middleware(LimitUploads::bytes(10_000));
                 route
+                    .post("/document", async |Valid(form): Valid<DocumentForm>| {
+                        Json(describe(Some(&form.document)))
+                    })
+                    .middleware(LimitUploads::bytes(100_000));
+                route
                     .post("/notes", async |Valid(form): Valid<NoteForm>| {
                         form.note.map_or(0, |note| note.len()).to_string()
                     })
@@ -314,6 +325,38 @@ async fn a_files_content_decides_its_type_whatever_its_name() {
         .attach("avatar", Attachment::from_data("Just text", "notes.txt"))
         .await;
     assert_eq!(text.json()["avatar"]["content_type"], Value::Null);
+}
+
+/// An OLE compound file with a stream of `len` bytes, whose root entry has the class ID `clsid`.
+fn compound_file(clsid: Option<uuid::Uuid>, len: usize) -> Vec<u8> {
+    let mut file = cfb::CompoundFile::create(std::io::Cursor::new(Vec::new())).unwrap();
+    if let Some(clsid) = clsid {
+        file.set_storage_clsid("/", clsid).unwrap();
+    }
+    std::io::Write::write_all(&mut file.create_stream("/Contents").unwrap(), &vec![0; len]).unwrap();
+    file.into_inner().into_inner()
+}
+
+#[tokio::test]
+async fn office_97_documents_keep_their_type_beyond_the_sniffed_bytes() {
+    let word = uuid::Uuid::from_u128(0x0002_0906_0000_0000_c000_0000_0000_0046);
+    let excel = uuid::Uuid::from_u128(0x0002_0820_0000_0000_c000_0000_0000_0046);
+    let powerpoint = uuid::Uuid::from_u128(0x6481_8d10_4f9b_11cf_86ea_00aa_00b9_29e8);
+
+    for (clsid, name, content_type, extension) in [
+        (Some(word), "cv.doc", "application/msword", "doc"),
+        (Some(excel), "prices.xls", "application/vnd.ms-excel", "xls"),
+        (Some(powerpoint), "pitch.ppt", "application/vnd.ms-powerpoint", "ppt"),
+        (None, "setup.msi", "application/x-ole-storage", "msi"),
+    ] {
+        let response = app()
+            .post("/document")
+            .attach("document", Attachment::from_data(compound_file(clsid, 20_000), name))
+            .await;
+
+        assert_eq!(response.json()["content_type"], content_type, "{name}");
+        assert_eq!(response.json()["extension"], extension, "{name}");
+    }
 }
 
 #[tokio::test]

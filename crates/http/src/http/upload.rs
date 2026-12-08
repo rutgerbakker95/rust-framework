@@ -13,6 +13,7 @@ use http_body::Body as _;
 use serde_json::{Map, Value};
 use tempfile::TempPath;
 use tokio::io::AsyncWriteExt;
+use uuid::Uuid;
 
 use super::input;
 use super::middleware::limits;
@@ -359,13 +360,64 @@ async fn store(
     }
     file.flush().await?;
 
+    let mut detected = infer::get(&sniffed);
+    if size > SNIFFED && detected.is_some_and(|kind| kind.mime_type() == "application/x-ole-storage") {
+        let whole = path.to_path_buf();
+        if let Ok(Some(document)) = tokio::task::spawn_blocking(move || office_document(&whole)).await {
+            detected = Some(document);
+        }
+    }
+
     Ok(UploadedFile(Arc::new(Stored {
         path,
         client_name,
         client_content_type,
         size: size as u64,
-        detected: infer::get(&sniffed),
+        detected,
     })))
+}
+
+/// The Word, Excel, or PowerPoint 97-2003 document type of an OLE compound file, which `infer`
+/// tells apart from an `.msi` installer by the class ID of the file's root entry. `infer` can only
+/// read that class ID from the whole file, so a document longer than the sniffed bytes would be
+/// detected as an `.msi`. This reads the class ID from the file's header and the root entry it
+/// points to, without reading the file's sector tables.
+fn office_document(path: &Path) -> Option<infer::Type> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    const WORD: Uuid = Uuid::from_u128(0x0002_0906_0000_0000_c000_0000_0000_0046);
+    const EXCEL: Uuid = Uuid::from_u128(0x0002_0820_0000_0000_c000_0000_0000_0046);
+    const EXCEL_5: Uuid = Uuid::from_u128(0x0002_0810_0000_0000_c000_0000_0000_0046);
+    const POWERPOINT: Uuid = Uuid::from_u128(0x6481_8d10_4f9b_11cf_86ea_00aa_00b9_29e8);
+
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut header = [0; 512];
+    file.read_exact(&mut header).ok()?;
+    let sector_len: u64 = match u16::from_le_bytes([header[30], header[31]]) {
+        9 => 512,
+        12 => 4096,
+        _ => return None,
+    };
+    // The root entry is the first entry of the first directory sector. Sectors are numbered
+    // from the end of the header, which takes one sector.
+    let directory = u32::from_le_bytes([header[48], header[49], header[50], header[51]]);
+    let mut root = [0; 128];
+    file.seek(SeekFrom::Start((u64::from(directory) + 1) * sector_len))
+        .ok()?;
+    file.read_exact(&mut root).ok()?;
+    if root[66] != 5 {
+        return None;
+    }
+    let clsid = Uuid::from_bytes_le(root[80..96].try_into().ok()?);
+
+    let (mime_type, extension, matcher): (_, _, infer::Matcher) = match clsid {
+        WORD => ("application/msword", "doc", infer::doc::is_doc),
+        EXCEL | EXCEL_5 => ("application/vnd.ms-excel", "xls", infer::doc::is_xls),
+        POWERPOINT => ("application/vnd.ms-powerpoint", "ppt", infer::doc::is_ppt),
+        _ => return None,
+    };
+
+    Some(infer::Type::new(infer::MatcherType::Doc, mime_type, extension, matcher))
 }
 
 async fn next_chunk(field: &mut multer::Field<'_>, limit: usize) -> Result<Option<Bytes>> {
