@@ -590,11 +590,23 @@ fn run_execute(
         while rows.next().map_err(map_rusqlite_error)?.is_some() {}
         Ok(())
     })?;
-    let rows_affected = conn.total_changes().saturating_sub(before);
     Ok(DriverResult {
-        rows_affected,
+        rows_affected: statement_changes(conn, before),
         last_insert_id: Some(LastInsertId::Signed(conn.last_insert_rowid())),
     })
+}
+
+/// The rows the statement that just ran inserted, updated, or deleted itself, as `sqlite3_changes`
+/// counts them, leaving out rows that its triggers, foreign key actions, and virtual tables change.
+///
+/// `changes` keeps the count of the last `INSERT`, `UPDATE`, or `DELETE` until another one completes,
+/// so a statement that changed no rows at all reads zero instead.
+fn statement_changes(conn: &Connection, total_before: u64) -> u64 {
+    if conn.total_changes() > total_before {
+        conn.changes()
+    } else {
+        0
+    }
 }
 
 fn run_result_sets(
@@ -619,9 +631,8 @@ fn run_result_sets(
         offset += count;
         let before = conn.total_changes();
         let rows = read_rows_from_stmt(&mut stmt, slice)?;
-        let rows_affected = conn.total_changes().saturating_sub(before);
         let result = DriverResult {
-            rows_affected,
+            rows_affected: statement_changes(conn, before),
             last_insert_id: Some(LastInsertId::Signed(conn.last_insert_rowid())),
         };
         sets.push((rows, result));

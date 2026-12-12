@@ -208,6 +208,57 @@ async fn scalars_and_result_groups_preserve_empty_null_and_multiple_completion_s
 }
 
 #[tokio::test]
+async fn write_counts_leave_out_rows_that_triggers_and_cascades_change() -> laravel::Result<()> {
+    let connection = connection()?;
+    connection
+        .query(
+            "CREATE TABLE authors (id INTEGER PRIMARY KEY);
+             CREATE TABLE books (id INTEGER PRIMARY KEY, author_id INTEGER REFERENCES authors (id) ON DELETE CASCADE);
+             CREATE TABLE posts (id INTEGER PRIMARY KEY, title TEXT);
+             CREATE VIRTUAL TABLE posts_search USING fts5(title, content = 'posts', content_rowid = 'id');
+             CREATE TRIGGER posts_inserted AFTER INSERT ON posts BEGIN
+                 INSERT INTO posts_search (rowid, title) VALUES (new.id, new.title);
+             END;
+             CREATE TRIGGER posts_updated AFTER UPDATE ON posts BEGIN
+                 INSERT INTO posts_search (posts_search, rowid, title) VALUES ('delete', old.id, old.title);
+                 INSERT INTO posts_search (rowid, title) VALUES (new.id, new.title);
+             END;
+             INSERT INTO authors VALUES (1), (2);
+             INSERT INTO books (author_id) VALUES (1), (1), (1), (2);",
+        )
+        .unprepared()
+        .await?;
+
+    let inserted = connection
+        .query("INSERT INTO posts VALUES (1, 'Draft')")
+        .insert()
+        .await?;
+    assert_eq!(inserted.rows_affected(), 1);
+    assert_eq!(
+        connection
+            .query("UPDATE posts SET title = 'Final' WHERE id = 1")
+            .update()
+            .await?,
+        1
+    );
+    assert_eq!(connection.query("DELETE FROM authors WHERE id = 1").delete().await?, 1);
+    assert_eq!(
+        connection.query("SELECT COUNT(*) FROM books").scalar::<i64>().await?,
+        Some(1)
+    );
+    let created = connection.query("CREATE TABLE notes (id INTEGER)").statement().await?;
+    assert_eq!(created.rows_affected(), 0);
+
+    let sets = connection
+        .query("UPDATE posts SET title = 'Published' WHERE id = 1; SELECT title FROM posts")
+        .select_result_sets()
+        .await?;
+    assert_eq!(sets[0].result.rows_affected(), 1);
+    assert_eq!(sets[1].result.rows_affected(), 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn query_errors_preserve_native_classification_and_binding_privacy() -> laravel::Result<()> {
     let connection = connection()?;
     connection
