@@ -936,6 +936,41 @@ async fn after_commit_preserves_nested_order_and_discards_rolled_back_descendant
 }
 
 #[tokio::test]
+async fn nested_scopes_keep_the_transaction_only_for_the_same_application() -> laravel::Result<()> {
+    let app = application();
+    let other = application();
+    let records = Arc::new(Mutex::new(Vec::new()));
+
+    app.scope(async || {
+        let rolled_back: laravel::Result<()> = db::transaction(async |_| {
+            app.scope(async || db::after_commit(push(&records, 1)).await).await?;
+            assert!(records.lock().unwrap().is_empty());
+
+            other.scope(async || db::after_commit(push(&records, 2)).await).await?;
+            assert_eq!(*records.lock().unwrap(), [2]);
+            Err(laravel::abort_with(409, "Roll back"))
+        })
+        .await;
+        assert_eq!(rolled_back.unwrap_err().status().as_u16(), 409);
+        assert_eq!(*records.lock().unwrap(), [2]);
+
+        db::transaction(async |_| {
+            app.scope(async || {
+                assert!(db::in_transaction()?);
+                db::after_commit(push(&records, 3)).await
+            })
+            .await?;
+            assert_eq!(*records.lock().unwrap(), [2]);
+            Ok(())
+        })
+        .await?;
+        assert_eq!(*records.lock().unwrap(), [2, 3]);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn ambient_callbacks_are_isolated_between_joined_transactions_and_inherited_by_tasks() -> laravel::Result<()> {
     let app = application();
     app.scope(async || {

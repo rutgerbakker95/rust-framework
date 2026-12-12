@@ -579,12 +579,15 @@ pub trait Internals: Sized {
     /// A context of the application `app`, for the request `request` or outside any request.
     fn new(app: Arc<App>, request: Option<RequestState>) -> Self;
 
+    /// A fresh scope that keeps the caller's transaction only within the same application.
+    fn for_scope(app: Arc<App>) -> Self;
+
     /// A new context for the same application, in this context's database transaction, so a job
     /// run now with `dispatch_sync` sees its caller's rows.
     #[must_use]
     fn fresh(&self) -> Self;
 
-    /// A new context of the same application, outside any request, as `Application::scope` makes.
+    /// A new context of the same application, outside any request or transaction.
     /// The scheduler runs each task in one.
     #[must_use]
     fn of_application(&self) -> Self;
@@ -704,6 +707,15 @@ impl Internals for Context {
             #[cfg(feature = "database")]
             database_defaults: crate::db::defaults::Defaults::default(),
         }
+    }
+
+    fn for_scope(app: Arc<App>) -> Self {
+        #[cfg(feature = "database")]
+        if let Some(current) = Self::current().filter(|context| Arc::ptr_eq(context.app(), &app)) {
+            return current.fresh();
+        }
+
+        Self::new(app, None)
     }
 
     fn fresh(&self) -> Self {

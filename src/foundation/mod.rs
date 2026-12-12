@@ -170,6 +170,9 @@ impl Application {
     /// # }
     /// ```
     ///
+    /// A nested scope on the same application keeps the caller's database transaction.
+    /// Each scope still gets its own memoized values.
+    ///
     /// `scope` boots the application first if it hasn't booted yet.
     ///
     /// # Panics
@@ -179,7 +182,7 @@ impl Application {
     pub async fn scope<T>(&self, callback: impl AsyncFnOnce() -> T) -> T {
         self.boot_or_panic().await;
 
-        Context::new(Arc::clone(&self.shared), None).scope(callback()).await
+        Context::for_scope(Arc::clone(&self.shared)).scope(callback()).await
     }
 
     /// Resolve one of the application's services, using its binding's lifetime.
